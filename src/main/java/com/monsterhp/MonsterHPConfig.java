@@ -44,6 +44,25 @@ public interface MonsterHPConfig extends Config {
         }
     }
 
+    @Getter
+    @RequiredArgsConstructor
+    enum NumericAndPercentageStyles
+    {
+        CURRENT_MAX_PERCENT("X/Y (%)"),
+        CURRENT_PERCENT("X (%)"),
+        PERCENT_CURRENT_MAX("(%) X/Y"),
+        PERCENT_CURRENT("(%) X");
+
+        @Getter
+        private final String group;
+
+        @Override
+        public String toString()
+        {
+            return group;
+        }
+    }
+
     @ConfigSection(
             name = "HP Settings",
             description = "Settings relating to HP",
@@ -388,12 +407,36 @@ public interface MonsterHPConfig extends Config {
     @ConfigItem(
             keyName = "numericAndPercentage",
             name = "Numeric and percentage",
-            description = "Show the numeric health followed by the percentage, e.g. 450 (75%). Monsters without a known numeric health keep showing the percentage only.",
+            description = "Show the numeric health followed by the percentage, e.g. 450 (75%).<br>Monsters without a known numeric health keep showing the percentage only.",
             position = 28,
             section = hp_settings
     )
     default boolean numericAndPercentage()
     {
         return false;
+    }
+
+    @ConfigItem(
+            keyName = "numericAndPercentageStyle",
+            name = "Numeric and percentage Style",
+            description = "Show display style of numeric and percentage 450 (75%).<br>Monsters without a known numeric health keep showing the percentage only.",
+            position = 29,
+            section = hp_settings
+    )
+    default NumericAndPercentageStyles numericAndPercentageStyle()
+    {
+        return NumericAndPercentageStyles.CURRENT_MAX_PERCENT;
+    }
+
+    @ConfigItem(
+            keyName = "npcRightClickMenu",
+            name = "Right-click menu",
+            description = "Shift + right-click an NPC to add it to the NPC Names list, change its display type or HP threshold, or remove it.",
+            position = 30,
+            section = hp_settings
+    )
+    default boolean npcRightClickMenu()
+    {
+        return true;
     }
 }
