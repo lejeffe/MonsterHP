@@ -4,27 +4,31 @@ package com.monsterhp;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Provides;
 
+import java.awt.Color;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import javax.inject.Inject;
 
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
-import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.*;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.game.NPCManager;
+import net.runelite.client.game.chatbox.ChatboxPanelManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.overlay.OverlayManager;
+import net.runelite.client.util.ColorUtil;
 import net.runelite.client.util.Text;
 import net.runelite.client.util.WildcardMatcher;
 import static net.runelite.api.gameval.NpcID.*;
@@ -35,6 +39,9 @@ import static net.runelite.api.gameval.VarbitID.*;
         name = "Monster HP Percentage"
 )
 public class MonsterHPPlugin extends Plugin {
+    // HP thresholds in the right-click menu in percent, converted to HP for numeric display
+    private static final int[] THRESHOLD_PRESETS = {5, 10, 15, 25, 50};
+
     @Inject
     private Client client;
 
@@ -50,6 +57,15 @@ public class MonsterHPPlugin extends Plugin {
     @Inject
     private ClientThread clientThread;
 
+    @Inject
+    private ConfigManager configManager;
+
+    @Inject
+    private ChatboxPanelManager chatboxPanelManager;
+
+    @Inject
+    private NPCManager npcManager;
+
     @Getter(AccessLevel.PACKAGE)
     private final Map<Integer, WanderingNPC> wanderingNPCs = new HashMap<>();
 
@@ -64,8 +80,6 @@ public class MonsterHPPlugin extends Plugin {
     private List<String> npcShowAllBlacklist = new ArrayList<>();
 
     private boolean npcShowAll = true;
-
-    private HashMap<Integer, WorldPoint> npcLocations = new HashMap<>();
 
     @Provides
     MonsterHPConfig getConfig(ConfigManager configManager) {
@@ -90,7 +104,6 @@ public class MonsterHPPlugin extends Plugin {
     protected void shutDown() throws Exception {
         overlayManager.remove(monsterhpoverlay);
         wanderingNPCs.clear();
-        npcLocations.clear();
     }
 
     @Subscribe
@@ -98,16 +111,7 @@ public class MonsterHPPlugin extends Plugin {
         final NPC npc = npcSpawned.getNpc();
         if (!isNpcInList(npc)) return;
 
-        WanderingNPC wnpc = new WanderingNPC(npc);
-
-        wnpc.setHpDisplayType(getNpcDisplayType(npc));
-
-        Integer thresholdOverride = getNpcThreshold(npc);
-        if (thresholdOverride != null)
-            wnpc.setHealthThreshold(thresholdOverride);
-
-        wanderingNPCs.put(npc.getIndex(), wnpc);
-        npcLocations.put(npc.getIndex(), npc.getWorldLocation());
+        wanderingNPCs.put(npc.getIndex(), createWanderingNpc(npc));
     }
 
     @Subscribe
@@ -117,7 +121,6 @@ public class MonsterHPPlugin extends Plugin {
         if (npc == null || !isNpcInList(npc)) return;
 
         wanderingNPCs.remove(npc.getIndex());
-        npcLocations.remove(npc.getIndex());
     }
 
     @Subscribe
@@ -125,7 +128,6 @@ public class MonsterHPPlugin extends Plugin {
         if (gameStateChanged.getGameState() == GameState.LOGIN_SCREEN ||
             gameStateChanged.getGameState() == GameState.HOPPING) {
             wanderingNPCs.clear();
-            npcLocations.clear();
         }
     }
 
@@ -142,36 +144,174 @@ public class MonsterHPPlugin extends Plugin {
         // So we have to do this special little step
         if (id == DUKE_SUCELLUS_DEAD || id == DUKE_SUCELLUS_DEAD_QUEST) {
             wanderingNPCs.remove(idx);
-            npcLocations.remove(idx);
         }
 
         // Actual method
         if (isNpcInList(npc)) {
-            WanderingNPC wnpc = new WanderingNPC(npc);
-
-            wnpc.setHpDisplayType(getNpcDisplayType(npc));
-
-            Integer thresholdOverride = getNpcThreshold(npc);
-            if (thresholdOverride != null)
-                wnpc.setHealthThreshold(thresholdOverride);
-
-            wanderingNPCs.put(idx, wnpc);
-            npcLocations.put(idx, npc.getWorldLocation());
+            wanderingNPCs.put(idx, createWanderingNpc(npc));
         } else {
             wanderingNPCs.remove(idx);
-            npcLocations.remove(idx);
         }
+    }
+
+    // Adds the "Monster HP" submenus when shift + right-clicking an NPC
+    @Subscribe
+    public void onMenuEntryAdded(MenuEntryAdded event) {
+        final MenuEntry menuEntry = event.getMenuEntry();
+        if (menuEntry.getType() != MenuAction.EXAMINE_NPC || !config.npcRightClickMenu() || !client.isKeyPressed(KeyCode.KC_SHIFT)) {
+            return;
+        }
+
+        final NPC npc = menuEntry.getNpc();
+        if (npc == null || !NpcRuleList.isStorableName(npc.getName())) {
+            return;
+        }
+
+        final String npcName = npc.getName();
+        final NpcRule currentRule = findNpcRule(npc);
+        final Integer maxHealth = getMaxHealth(npc);
+        final NpcThreshold currentThreshold = getThreshold(currentRule, maxHealth);
+
+        createDisplayTypeMenu(event.getTarget(), npcName, currentRule, currentThreshold, maxHealth);
+        createThresholdMenu(event.getTarget(), npcName, currentRule, currentThreshold, maxHealth);
+    }
+
+    private void createDisplayTypeMenu(String target, String npcName, NpcRule currentRule, NpcThreshold currentThreshold, Integer maxHealth) {
+        final Menu submenu = createSubmenu(-1, "Monster HP", target);
+        for (NpcRule.DisplayType displayType : NpcRule.DisplayType.values()) {
+            boolean isCurrent = currentRule != null && currentRule.displayType == displayType;
+
+            // Keep the threshold, converted if the new display type uses the other unit
+            NpcThreshold threshold = currentThreshold == null || isCurrent ? currentThreshold
+                    : currentThreshold.convertTo(resolveDisplayType(displayType), maxHealth);
+            addOption(submenu, displayType.label, isCurrent, () -> saveNpcEntry(npcName, displayType, threshold));
+        }
+
+        // Only NPCs with their own entry can be removed, not those shown by a wildcard, id or show all
+        if (NpcRuleList.hasExactEntry(selectedNpcsWithRules, npcName)) {
+            addOption(submenu, "Remove", false, () -> saveNpcNames(NpcRuleList.remove(config.npcToShowHp(), npcName)));
+        }
+    }
+
+    // Numeric display uses HP values, the others use percentages. Showing both also supports HP through "Custom..."
+    private void createThresholdMenu(String target, String npcName, NpcRule currentRule, NpcThreshold currentThreshold, Integer maxHealth) {
+        final NpcRule.DisplayType displayType = currentRule == null ? NpcRule.DisplayType.DEFAULT : currentRule.displayType;
+
+        final Menu submenu = createSubmenu(-2, "Monster HP threshold", target);
+        if (currentThreshold != null) {
+            addOption(submenu, "None", false, () -> saveNpcEntry(npcName, displayType, null));
+        }
+
+        boolean isCurrentShown = currentThreshold == null;
+        NpcThreshold previous = null;
+        for (int preset : THRESHOLD_PRESETS) {
+            NpcThreshold threshold = new NpcThreshold(preset, true).convertTo(resolveDisplayType(displayType), maxHealth);
+            if (threshold.isSame(previous)) {
+                continue; // NPCs with low max health can get the same HP for several presets
+            }
+            previous = threshold;
+
+            boolean isCurrent = threshold.isSame(currentThreshold);
+            isCurrentShown |= isCurrent;
+            addOption(submenu, threshold.getLabel(), isCurrent, () -> saveNpcEntry(npcName, displayType, threshold));
+        }
+
+        // Thresholds that are not one of the presets, only shown for information
+        if (!isCurrentShown) {
+            addOption(submenu, currentThreshold.getLabel(), true, () -> {});
+        }
+
+        addOption(submenu, "Custom...", false, () -> openThresholdInput(npcName, displayType, maxHealth));
+    }
+
+    private void openThresholdInput(String npcName, NpcRule.DisplayType displayType, Integer maxHealth) {
+        final NpcRule.DisplayType resolvedType = resolveDisplayType(displayType);
+
+        String hint = "1-100%";
+        if (NpcThreshold.isHpByDefault(resolvedType, maxHealth)) {
+            hint = "max " + maxHealth + " HP" + (resolvedType == NpcRule.DisplayType.BOTH ? ", add % for percentage" : "");
+        }
+
+        chatboxPanelManager.openTextInput("HP threshold for " + npcName + " (" + hint + ")")
+                .addCharValidator(c -> (c >= '0' && c <= '9') || c == '%')
+                .onDone((Predicate<String>) input -> {
+                    if (input.isEmpty()) {
+                        return true;
+                    }
+
+                    NpcThreshold threshold = NpcThreshold.parse(input, resolvedType, maxHealth);
+                    if (threshold == null) {
+                        return false; // Keep the input open
+                    }
+
+                    saveNpcEntry(npcName, displayType, threshold);
+                    return true;
+                })
+                .build();
+    }
+
+    private Menu createSubmenu(int index, String option, String target) {
+        return client.getMenu().createMenuEntry(index)
+                .setOption(option)
+                .setTarget(target)
+                .setType(MenuAction.RUNELITE)
+                .createSubMenu();
+    }
+
+    private void addOption(Menu submenu, String label, boolean isCurrent, Runnable onClick) {
+        submenu.createMenuEntry(0)
+                .setOption(isCurrent ? ColorUtil.prependColorTag(label + " (current)", Color.GREEN) : label)
+                .setType(MenuAction.RUNELITE)
+                .onClick(e -> onClick.run());
+    }
+
+    // Default follows the plugin settings
+    private NpcRule.DisplayType resolveDisplayType(NpcRule.DisplayType displayType) {
+        if (displayType != NpcRule.DisplayType.DEFAULT) {
+            return displayType;
+        }
+        if (config.numericAndPercentage()) {
+            return NpcRule.DisplayType.BOTH;
+        }
+        return config.numericAllHealth() ? NpcRule.DisplayType.NUMERIC : NpcRule.DisplayType.PERCENTAGE;
+    }
+
+    // Returns null if the NPC has no threshold
+    private NpcThreshold getThreshold(NpcRule rule, Integer maxHealth) {
+        if (rule == null || rule.threshold == null || rule.threshold <= 0) {
+            return null;
+        }
+        boolean isPercent = rule.thresholdPercent || !NpcThreshold.isHpByDefault(resolveDisplayType(rule.displayType), maxHealth);
+        return new NpcThreshold(rule.threshold, isPercent);
+    }
+
+    // Returns null if the max health is unknown
+    private Integer getMaxHealth(NPC npc) {
+        if (BossUtil.isNpcBoss(npc)) {
+            int bossHealth = client.getVarbitValue(HPBAR_HUD_BASEHP);
+            if (bossHealth > 0) {
+                return bossHealth;
+            }
+        }
+        Integer maxHealth = npcManager.getHealth(npc.getId());
+        return maxHealth != null && maxHealth > 0 ? maxHealth : null;
+    }
+
+    private void saveNpcEntry(String npcName, NpcRule.DisplayType displayType, NpcThreshold threshold) {
+        Integer value = threshold == null ? null : threshold.value;
+        boolean hasPercentSign = threshold != null && threshold.needsPercentSign(resolveDisplayType(displayType));
+        saveNpcNames(NpcRuleList.setEntry(config.npcToShowHp(), npcName, displayType, value, hasPercentSign));
+    }
+
+    // Triggers onConfigChanged, which reloads the lists and rebuilds the tracked NPCs
+    private void saveNpcNames(String npcNames) {
+        configManager.setConfiguration("MonsterHP", "npcToShowHp", npcNames);
     }
 
     @Subscribe
     public void onGameTick(GameTick event) {
         if (!config.showOverlay()) {
             return;
-        }
-
-        HashMap<WorldPoint, Integer> locationCount = new HashMap<>();
-        for (WorldPoint location : npcLocations.values()) {
-            locationCount.merge(location, 1, Integer::sum);
         }
 
         for (NPC npc : client.getTopLevelWorldView().npcs()) {
@@ -182,12 +322,12 @@ public class MonsterHPPlugin extends Plugin {
             final WanderingNPC wnpc = wanderingNPCs.get(npc.getIndex());
 
             if (wnpc != null) {
-                updateWnpcProperties(npc, wnpc, locationCount);
+                updateWnpcProperties(npc, wnpc);
             }
         }
     }
 
-    private void updateWnpcProperties(NPC npc, WanderingNPC wnpc, Map<WorldPoint, Integer> locationCount) {
+    private void updateWnpcProperties(NPC npc, WanderingNPC wnpc) {
         // Runelite api npc actor method to calculate npc hp ratio
         double monsterHp = ((double) npc.getHealthRatio() / (double) npc.getHealthScale() * 100);
 
@@ -212,25 +352,16 @@ public class MonsterHPPlugin extends Plugin {
         boolean isDoomBoss = BossUtil.DOOM_BOSS_IDS.contains(npc.getId());
 
         // Update WanderingNPC properties
-        if (!npc.isDead() && ((npc.getHealthRatio() / npc.getHealthScale() != 1) || isDoomBoss)) {
+        boolean hasHealthBar = npc.getHealthRatio() >= 0 && npc.getHealthScale() > 0;
+        if (!npc.isDead() && (hasHealthBar || isDoomBoss)) {
             wnpc.setHealthRatio(monsterHp);
-            wnpc.setCurrentLocation(npc.getWorldLocation());
             wnpc.setDead(false);
-
-            WorldPoint currentLocation = wnpc.getCurrentLocation();
-
-            if (locationCount.containsKey(currentLocation)) {
-                wnpc.setOffset(locationCount.get(currentLocation) - 1);
-                locationCount.put(currentLocation, locationCount.get(currentLocation) - 1);
-            }
         } else if (npc.isDead()) {
             wnpc.setHealthRatio(0);
             if (config.hideDeath()) {
                 wnpc.setDead(true);
             }
         }
-
-        npcLocations.put(wnpc.getNpcIndex(), wnpc.getCurrentLocation());
     }
 
     private boolean isNpcNameInShowAllBlacklist(NPC npc, String npcName) {
@@ -245,9 +376,20 @@ public class MonsterHPPlugin extends Plugin {
     }
 
     private boolean isNpcNameInList(String npcName) {
+        if (npcName == null) {
+            return false;
+        }
+
         // Check for exact match or wildcard match
-        return npcName != null && (selectedNpcs.contains(npcName) ||
-                selectedNpcs.stream().anyMatch(pattern -> WildcardMatcher.matches(pattern, npcName)));
+        if (selectedNpcs.contains(npcName)) {
+            return true;
+        }
+        for (String pattern : selectedNpcs) {
+            if (pattern.indexOf('*') >= 0 && WildcardMatcher.matches(pattern, npcName)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isNpcIdInList(int npcId) {
@@ -258,7 +400,7 @@ public class MonsterHPPlugin extends Plugin {
         if (isNpcIdBlacklisted(npc)) return false;
 
         String npcName = npc.getName();
-        String npcNameLower = npcName == null ? null : npcName.toLowerCase();
+        String npcNameLower = NpcRuleList.normalizeName(npcName);
 
         boolean isInList = (isNpcNameInList(npcNameLower) || isNpcIdInList(npc.getId()));
 
@@ -329,44 +471,28 @@ public class MonsterHPPlugin extends Plugin {
         return rawValues;
     }
 
-    
-    NpcRule.DisplayType getNpcDisplayType(NPC npc) {
-        String npcName = Objects.requireNonNull(npc.getName()).toLowerCase();
-        for (String npcRaw : selectedNpcsWithRules) {
-            NpcRule rule = getNpcRule(npcRaw);
-            if (WildcardMatcher.matches(rule.namePattern, npcName)) {
-                return rule.displayType;
-            }
-        }
-        String npcId = String.valueOf(npc.getId());
-        for (String idRaw : selectedNpcIDsWithRules) {
-            NpcRule rule = getNpcRule(idRaw);
-            if (rule.namePattern.equals(npcId)) {
-                return rule.displayType;
-            }
-        }
-        return NpcRule.DisplayType.DEFAULT;
+    // Returns null if the NPC has no entry in the name or id list
+    private NpcRule findNpcRule(NPC npc) {
+        return NpcRuleList.findRule(selectedNpcsWithRules, selectedNpcIDsWithRules, npc.getName(), npc.getId());
     }
 
-    Integer getNpcThreshold(NPC npc) {
-        String npcName = Objects.requireNonNull(npc.getName()).toLowerCase();
-        for (String npcRaw : selectedNpcsWithRules) {
-            NpcRule rule = getNpcRule(npcRaw);
-            if (WildcardMatcher.matches(rule.namePattern, npcName)) {
-                return rule.threshold;
+    private WanderingNPC createWanderingNpc(NPC npc) {
+        WanderingNPC wnpc = new WanderingNPC(npc);
+
+        NpcRule rule = findNpcRule(npc);
+        if (rule != null) {
+            wnpc.setHpDisplayType(rule.displayType);
+            if (rule.threshold != null) {
+                wnpc.setHealthThreshold(rule.threshold);
+                wnpc.setHealthThresholdPercent(rule.thresholdPercent);
             }
         }
-        String npcId = String.valueOf(npc.getId());
-        for (String idRaw : selectedNpcIDsWithRules) {
-            NpcRule rule = getNpcRule(idRaw);
-            if (rule.namePattern.equals(npcId)) {
-                return rule.threshold;
-            }
-        }
-        return null;
+
+        return wnpc;
     }
 
     private void rebuildAllNpcs() {
+        Map<Integer, WanderingNPC> previousNpcs = new HashMap<>(wanderingNPCs);
         wanderingNPCs.clear();
 
         if (client.getGameState() != GameState.LOGGED_IN &&
@@ -377,16 +503,16 @@ public class MonsterHPPlugin extends Plugin {
 
         for (NPC npc : client.getTopLevelWorldView().npcs()) {
             if (isNpcInList(npc)) {
-                WanderingNPC wnpc = new WanderingNPC(npc);
+                WanderingNPC wnpc = createWanderingNpc(npc);
 
-                wnpc.setHpDisplayType(getNpcDisplayType(npc));
-
-                Integer thresholdOverride = getNpcThreshold(npc);
-                if (thresholdOverride != null)
-                    wnpc.setHealthThreshold(thresholdOverride);
+                // Keep the remembered HP, otherwise every list change would reset it to 100%
+                WanderingNPC previous = previousNpcs.get(npc.getIndex());
+                if (previous != null && previous.getNpc() == npc) {
+                    wnpc.setHealthRatio(previous.getHealthRatio());
+                    wnpc.setDead(previous.isDead());
+                }
 
                 wanderingNPCs.put(npc.getIndex(), wnpc);
-                npcLocations.put(npc.getIndex(), npc.getWorldLocation());
             }
         }
     }
@@ -426,6 +552,7 @@ public class MonsterHPPlugin extends Plugin {
         String name = (parts.length > 0 && !parts[0].isEmpty()) ? parts[0] : "";
         NpcRule.DisplayType displayType = NpcRule.DisplayType.DEFAULT;
         Integer threshold = null;
+        boolean thresholdPercent = false;
 
         // Start from index 1 to skip the name/id part
         // so a numeric id like "1234" is never misread as a threshold
@@ -435,14 +562,18 @@ public class MonsterHPPlugin extends Plugin {
                 displayType = NpcRule.DisplayType.NUMERIC;
             } else if (s.equalsIgnoreCase("p")) {
                 displayType = NpcRule.DisplayType.PERCENTAGE;
+            } else if (s.equalsIgnoreCase("np") || s.equalsIgnoreCase("pn")) {
+                displayType = NpcRule.DisplayType.BOTH;
             } else {
                 try {
-                    threshold = Integer.parseInt(s);
+                    boolean isPercent = s.endsWith("%");
+                    threshold = Integer.parseInt(isPercent ? s.substring(0, s.length() - 1) : s);
+                    thresholdPercent = isPercent;
                 }
                 catch (NumberFormatException ignored) {} // ignore invalid parts
             }
         }
 
-        return new NpcRule(name, displayType, threshold);
+        return new NpcRule(name, displayType, threshold, thresholdPercent);
     }
 }

@@ -3,7 +3,6 @@ package com.monsterhp;
 import lombok.Getter;
 import lombok.Setter;
 import net.runelite.api.NPC;
-import net.runelite.api.coords.WorldPoint;
 
 public class WanderingNPC {
     @Getter
@@ -17,10 +16,6 @@ public class WanderingNPC {
     @Getter
     @Setter
     private NPC npc;
-
-    @Getter
-    @Setter
-    private WorldPoint currentLocation;
 
     @Getter
     @Setter
@@ -40,15 +35,15 @@ public class WanderingNPC {
 
     @Getter
     @Setter
-    private int offset;
-
-    @Getter
-    @Setter
     private NpcRule.DisplayType hpDisplayType;
 
     @Getter
     @Setter
     private int healthThreshold;
+
+    @Getter
+    @Setter
+    private boolean healthThresholdPercent;
 
     @Getter
     @Setter
@@ -59,14 +54,13 @@ public class WanderingNPC {
         this.id = npc.getId();
         this.npcName = npc.getName();
         this.npcIndex = npc.getIndex();
-        this.currentLocation = npc.getWorldLocation();
         this.currentHp = 100;
         this.healthRatio = 100;
         this.healthScale = npc.getHealthScale();
         this.isDead = false;
-        this.offset = 0;
         this.hpDisplayType = NpcRule.DisplayType.DEFAULT;
         this.healthThreshold = 0;
+        this.healthThresholdPercent = false;
         this.supportsNumeric = true;
     }
 }

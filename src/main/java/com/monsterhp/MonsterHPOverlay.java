@@ -29,13 +29,14 @@ public class MonsterHPOverlay extends Overlay {
     private NPCManager npcManager;
     protected String lastFont = "";
     protected int lastFontSize = 0;
+    protected boolean lastCustomFont = false;
     protected boolean useRunescapeFont = true;
     protected MonsterHPConfig.FontStyle lastFontStyle = MonsterHPConfig.FontStyle.DEFAULT;
     protected Font font = null;
 
     NumberFormat format = new DecimalFormat("#");
-    NumberFormat oneDecimalFormat = new DecimalFormat("#.0");
-    NumberFormat twoDecimalFormat = new DecimalFormat("#.00");
+    NumberFormat oneDecimalFormat = new DecimalFormat("0.0");
+    NumberFormat twoDecimalFormat = new DecimalFormat("0.00");
 
     @Inject
     MonsterHPOverlay(MonsterHPPlugin plugin, MonsterHPConfig config, NPCManager npcManager) {
@@ -73,6 +74,13 @@ public class MonsterHPOverlay extends Overlay {
             || (displayType == NpcRule.DisplayType.DEFAULT && config.numericAllHealth());
     }
 
+    // The global setting only applies to NPCs without their own display rule (:n, :p or :np)
+    private boolean useNumericAndPercentageDisplay(WanderingNPC wnpc) {
+        NpcRule.DisplayType displayType = wnpc.getHpDisplayType();
+        return displayType == NpcRule.DisplayType.BOTH
+            || (displayType == NpcRule.DisplayType.DEFAULT && config.numericAndPercentage());
+    }
+
     private String getCurrentHpString(WanderingNPC wnpc) {
         boolean showNumericHealth = useNumericDisplay(wnpc);
         NPC npc = wnpc.getNpc();
@@ -101,7 +109,8 @@ public class MonsterHPOverlay extends Overlay {
         switch (config.decimalHp()) {
             case 1:  return String.valueOf(oneDecimalFormat.format(healthRatio));
             case 2:  return String.valueOf(twoDecimalFormat.format(healthRatio));
-            default: return String.valueOf((healthRatio >= 1) ? format.format(healthRatio) : twoDecimalFormat.format(healthRatio));
+            // Below 1% decimals are always shown, so a living npc is not displayed as 0
+            default: return String.valueOf((healthRatio >= 1 || healthRatio == 0) ? format.format(healthRatio) : twoDecimalFormat.format(healthRatio));
         }
     }
 
@@ -150,8 +159,10 @@ public class MonsterHPOverlay extends Overlay {
 
         // Coloring
         Color timerColor = config.normalHPColor();
+        int healthThreshold = wnpc.getHealthThreshold();
         boolean isHealthBelowThreshold = wNpcHealthRatio < config.lowHPThreshold();
-        if (config.useLowHP() && isHealthBelowThreshold) {
+        // An NPC's own threshold replaces the global one
+        if (config.useLowHP() && healthThreshold <= 0 && isHealthBelowThreshold) {
             timerColor = config.lowHPColor();
         }
 
@@ -166,10 +177,12 @@ public class MonsterHPOverlay extends Overlay {
         }
 
         // Per NPC Threshold support
-        int healthThreshold = wnpc.getHealthThreshold();
         if (healthThreshold > 0) {
-            boolean belowThreshold = isUsingNumeric ?
-                (int) Math.round(wnpc.getCurrentHp()) < healthThreshold : wNpcHealthRatio < healthThreshold;
+            // In HP when numeric health is shown (alone or with the percentage), unless written with a % sign
+            boolean isHpThreshold = maxHealth != null && !wnpc.isHealthThresholdPercent()
+                && (isUsingNumeric || useNumericAndPercentageDisplay(wnpc));
+            boolean belowThreshold = isHpThreshold ?
+                (int) Math.round((wNpcHealthRatio / 100) * maxHealth) < healthThreshold : wNpcHealthRatio < healthThreshold;
             if (belowThreshold) {
                 timerColor = config.lowHPColor();
             }
@@ -178,6 +191,34 @@ public class MonsterHPOverlay extends Overlay {
         String currentHPString = getCurrentHpString(wnpc);
         if (config.appendPercentSymbol() && !isUsingNumeric) {
             currentHPString += "%";
+        }
+
+        // Numeric health combined with the percentage, when the numeric health is known
+        if (useNumericAndPercentageDisplay(wnpc) && maxHealth != null && maxHealth > 0) {
+            int numericHealth = BossUtil.isNpcBoss(npc)
+                    ? client.getVarbitValue(HPBAR_HUD_HP)
+                    : (int) Math.round((wNpcHealthRatio / 100) * maxHealth);
+
+            // Get percentage with decimals if any, and append the % symbol if enabled in the config
+            String percentageFinal = getNpcDecimalHealthPercentage(wNpcHealthRatio) + (config.appendPercentSymbol() ? "%" : "");
+
+            switch (config.numericAndPercentageStyle()) {
+                case CURRENT_MAX_PERCENT:
+                    currentHPString = numericHealth + "/" + maxHealth + " (" + percentageFinal + ")";
+                    break;
+                case CURRENT_PERCENT:
+                    currentHPString = numericHealth + " (" + percentageFinal + ")";
+                    break;
+                case PERCENT_CURRENT_MAX:
+                    currentHPString = "(" + percentageFinal + ") " + numericHealth + "/" + maxHealth;
+                    break;
+                case PERCENT_CURRENT:
+                    currentHPString = "(" + percentageFinal + ") " + numericHealth;
+                    break;
+                default:
+                    currentHPString = numericHealth + " (" + percentageFinal + ")";
+                    break;
+            }
         }
 
         if (config.stackHp()) {
@@ -241,10 +282,9 @@ public class MonsterHPOverlay extends Overlay {
 
     private void updateFont() {
         //only perform anything within this function if any settings related to the font have changed
-        if (!lastFont.equals(config.fontName()) || lastFontSize != config.fontSize() || lastFontStyle != config.fontStyle()) {
-            if (config.customFont()) {
-                lastFont = config.fontName();
-            }
+        if (lastCustomFont != config.customFont() || !lastFont.equals(config.fontName()) || lastFontSize != config.fontSize() || lastFontStyle != config.fontStyle()) {
+            lastCustomFont = config.customFont();
+            lastFont = config.fontName();
             lastFontSize = config.fontSize();
             lastFontStyle = config.fontStyle();
 
@@ -306,6 +346,9 @@ public class MonsterHPOverlay extends Overlay {
                 // Enable antialiasing for smoother text (just to be sure)
                 g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
+                // Prevent Java from snapping the outline to the pixel grid, which shifts it away from the letters
+                g2d.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+
                 // Translate the graphics
                 g2d.translate(textLoc.getX(), textLoc.getY());
 
@@ -366,15 +409,16 @@ public class MonsterHPOverlay extends Overlay {
         // Calculate the health percentage
         double healthPercentage = (double) currentHealth / maxHealth;
 
-        // Get config RGB values
+        // Get config RGBA values
         Color colorA = config.gradientHPColorA();
         Color colorB = config.gradientHPColorB();
 
-        // Calculate the gradient depending on percentage and RGB values
+        // Calculate the gradient depending on percentage and RGBA values
         int red = (int) (colorB.getRed() + (colorA.getRed() - colorB.getRed()) * healthPercentage);
         int green = (int) (colorB.getGreen() + (colorA.getGreen() - colorB.getGreen()) * healthPercentage);
         int blue = (int) (colorB.getBlue() + (colorA.getBlue() - colorB.getBlue()) * healthPercentage);
+        int alpha = (int) (colorB.getAlpha() + (colorA.getAlpha() - colorB.getAlpha()) * healthPercentage);
 
-        return new Color(red, green, blue);
+        return new Color(red, green, blue, alpha);
     }
 }
